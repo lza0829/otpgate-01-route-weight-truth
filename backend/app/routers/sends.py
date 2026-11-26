@@ -1,9 +1,8 @@
 from __future__ import annotations
-from datetime import datetime
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from app.db import db, rows_to_list
-from app.services.common import audit, now_str
+from app.db import db
+from app.services import routing
 
 router = APIRouter(tags=["投递"])
 
@@ -14,97 +13,96 @@ class SendCreate(BaseModel):
     备注: str = ""
 
 
-def pick_channel(conn):
-    policy = conn.execute("SELECT mode FROM route_policy WHERE id=1").fetchone()["mode"]
-    if policy == "强制主路":
-        row = conn.execute(
-            "SELECT * FROM channels WHERE role='主路' AND status='启用' LIMIT 1"
-        ).fetchone()
-    elif policy == "强制备路":
-        row = conn.execute(
-            "SELECT * FROM channels WHERE role='备路' AND status='启用' LIMIT 1"
-        ).fetchone()
-    else:
-        row = conn.execute(
-            """
-            SELECT * FROM channels WHERE status='启用'
-            ORDER BY weight DESC, id ASC LIMIT 1
-            """
-        ).fetchone()
-    return row
-
-
 @router.get("/投递单")
 def list_sends():
     with db() as conn:
-        rows = rows_to_list(
-            conn.execute(
-                """
-                SELECT s.*, c.name AS channel_name, f.name AS failover_name
-                FROM sends s
-                LEFT JOIN channels c ON c.id = s.channel_id
-                LEFT JOIN channels f ON f.id = s.failover_channel_id
-                ORDER BY s.id DESC
-                """
+        rows = conn.execute(
+            """
+            SELECT s.*, c.name AS channel_name, f.name AS failover_name
+            FROM sends s
+            LEFT JOIN channels c ON c.id = s.channel_id
+            LEFT JOIN channels f ON f.id = s.failover_channel_id
+            ORDER BY s.id DESC
+            """
+        ).fetchall()
+        trace_counts = {
+            r["send_id"]: r["n"]
+            for r in conn.execute(
+                "SELECT send_id, COUNT(*) n FROM route_traces GROUP BY send_id"
             ).fetchall()
-        )
-    return [
-        {
-            "编号": r["id"],
-            "投递单号": r["serial"],
-            "手机掩码": r["phone_mask"],
-            "场景": r["scene"],
-            "状态": r["status"],
-            "通道": r["channel_name"] or "-",
-            "切备通道": r["failover_name"] or "-",
-            "创建时间": r["created_at"],
-            "备注": r["note"],
         }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        d = dict(r)
+        out.append({
+            "编号": d["id"],
+            "投递单号": d["serial"],
+            "手机掩码": d["phone_mask"],
+            "场景": d["scene"],
+            "状态": d["status"],
+            "通道": d["channel_name"] or "-",
+            "通道编号": d["channel_id"],
+            "切备通道": d["failover_name"] or "-",
+            "切备通道编号": d["failover_channel_id"],
+            "创建时间": d["created_at"],
+            "备注": d["note"],
+            # ── 选路真源（臂A）旁读字段 ──
+            "真源": routing.TRUTH_ARM,
+            "已物化": bool(d["channel_materialized"]),
+            "物化时间": d["materialized_at"],
+            "择路模式": d["pick_mode"],
+            "主路权重快照": d["weight_main"],
+            "备路权重快照": d["weight_backup"],
+            "命中权重": d["pick_weight"],
+            "轨迹数": trace_counts.get(d["id"], 0),
+        })
+    return out
 
 
 @router.post("/投递单")
 def create_send(body: SendCreate):
-    with db() as conn:
-        ch = pick_channel(conn)
-        if not ch:
-            raise HTTPException(400, "无可用通道")
-        serial = f"验{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        now = now_str()
-        cur = conn.execute(
-            """
-            INSERT INTO sends(serial, phone_mask, scene, status, channel_id, note, created_at)
-            VALUES (?, ?, ?, '待投递', ?, ?, ?)
-            """,
-            (serial, body.手机掩码, body.场景, ch["id"], body.备注, now),
-        )
-        sid = cur.lastrowid
-        audit(conn, "投递单", sid, "创建", serial)
-    return {"编号": sid, "投递单号": serial, "通道": ch["name"]}
+    try:
+        return routing.create_send(body.手机掩码, body.场景, body.备注)
+    except routing.RouteError as e:
+        raise HTTPException(e.status, e.message)
 
 
 @router.post("/投递单/{sid}/投递")
 def dispatch_send(sid: int):
+    try:
+        return routing.dispatch_send(sid)
+    except routing.RouteError as e:
+        raise HTTPException(e.status, e.message)
+
+
+@router.get("/投递单/{sid}/轨迹")
+def send_traces(sid: int):
     with db() as conn:
-        s = conn.execute("SELECT * FROM sends WHERE id=?", (sid,)).fetchone()
+        s = conn.execute("SELECT id FROM sends WHERE id=?", (sid,)).fetchone()
         if not s:
             raise HTTPException(404, "投递单不存在")
-        if s["status"] not in ("待投递", "已切备"):
-            raise HTTPException(400, f"当前状态不可投递：{s['status']}")
-        ch_id = s["failover_channel_id"] or s["channel_id"]
-        ch = conn.execute("SELECT * FROM channels WHERE id=?", (ch_id,)).fetchone()
-        if not ch or ch["status"] != "启用":
-            raise HTTPException(400, "目标通道不可用")
-        inflight = conn.execute(
-            "SELECT COUNT(*) c FROM sends WHERE channel_id=? AND status='投递中'",
-            (ch_id,),
-        ).fetchone()["c"]
-        if inflight >= ch["concurrency_limit"]:
-            raise HTTPException(400, "通道并发已满")
-        conn.execute(
-            "UPDATE sends SET status='投递中', channel_id=?, sent_at=? WHERE id=?",
-            (ch_id, now_str(), sid),
-        )
-        audit(conn, "投递单", sid, "投递", ch["name"])
-    return {"结果": "投递中", "通道": ch["name"]}
+        return routing.list_traces(conn, sid)
+
+
+@router.get("/投递单/{sid}/重放")
+def send_replay(sid: int):
+    """按选定真源（臂A）重放：只宣读物化决定，轨迹仅核对/附件，绝不反写通道。"""
+    try:
+        cr = routing.build_cross_read(sid)
+    except routing.RouteError as e:
+        raise HTTPException(e.status, e.message)
+    return {
+        "真源": routing.TRUTH_ARM,
+        "口径": routing.TRUTH_STATEMENT,
+        "投递单号": cr["投递单号"],
+        "状态": cr["状态"],
+        "物化通道": cr["验码单通道列"],
+        "权重快照": cr["权重快照"],
+        "轨迹与物化一致": cr["轨迹与物化一致"],
+        "轨迹汇总另一臂候选": cr["轨迹汇总另一臂候选"],
+        "结论": (
+            "以物化通道为准，重放不改变任何已投单字段"
+            if cr["轨迹与物化一致"]
+            else "轨迹存在第二账/缺锚：臂A仍以物化列为准，建议调用纠偏口补锚"
+        ),
+    }

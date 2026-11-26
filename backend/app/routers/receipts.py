@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import db, rows_to_list
 from app.services.common import audit, get_setting, now_str
+from app.services import routing
 
 router = APIRouter(tags=["回执"])
 
@@ -43,31 +44,34 @@ def list_receipts():
 def add_receipt(sid: int, body: ReceiptBody):
     if body.结果 not in ("成功", "失败"):
         raise HTTPException(400, "结果非法")
-    with db() as conn:
-        s = conn.execute("SELECT * FROM sends WHERE id=?", (sid,)).fetchone()
-        if not s:
-            raise HTTPException(404, "投递单不存在")
-        ch_id = s["failover_channel_id"] or s["channel_id"]
-        if not ch_id:
-            raise HTTPException(400, "无通道")
-        conn.execute(
-            """
-            INSERT INTO receipts(send_id, channel_id, result, vendor_code, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (sid, ch_id, body.结果, body.厂商码, now_str()),
-        )
-        allow_late = get_setting(conn, "回执晚到可改写", "是")
-        if s["status"] in ("投递中", "已切备") or (allow_late == "是" and s["status"] in ("已失败", "已送达")):
-            new_status = "已送达" if body.结果 == "成功" else "已失败"
+    with routing.routing_lock:
+        with db() as conn:
+            s = conn.execute("SELECT * FROM sends WHERE id=?", (sid,)).fetchone()
+            if not s:
+                raise HTTPException(404, "投递单不存在")
+            ch_id = s["failover_channel_id"] or s["channel_id"]
+            if not ch_id:
+                raise HTTPException(400, "无通道")
             conn.execute(
-                "UPDATE sends SET status=?, finished_at=? WHERE id=?",
-                (new_status, now_str(), sid),
+                """
+                INSERT INTO receipts(send_id, channel_id, result, vendor_code, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, ch_id, body.结果, body.厂商码, now_str()),
             )
-            if body.结果 == "成功":
+            allow_late = get_setting(conn, "回执晚到可改写", "是")
+            if s["status"] in ("投递中", "已切备") or (allow_late == "是" and s["status"] in ("已失败", "已送达")):
+                new_status = "已送达" if body.结果 == "成功" else "已失败"
                 conn.execute(
-                    "UPDATE channels SET consecutive_fails=0 WHERE id=?",
-                    (ch_id,),
+                    "UPDATE sends SET status=?, finished_at=? WHERE id=?",
+                    (new_status, now_str(), sid),
                 )
-        audit(conn, "回执", sid, body.结果, body.厂商码)
+                if body.结果 == "成功":
+                    conn.execute(
+                        "UPDATE channels SET consecutive_fails=0 WHERE id=?",
+                        (ch_id,),
+                    )
+            # 回执推进状态后，同笔把路况桶/轧差快照对齐物化真源。
+            routing.settle_conn(conn)
+            audit(conn, "回执", sid, body.结果, body.厂商码)
     return {"结果": "回执已记"}

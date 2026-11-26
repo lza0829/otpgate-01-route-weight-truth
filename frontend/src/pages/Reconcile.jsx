@@ -1,22 +1,16 @@
-import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import React from 'react'
+import { ReconcileDiffProbe } from '../components/probes'
 
 export default function Reconcile() {
-  const [data, setData] = useState(null)
-  const [err, setErr] = useState('')
-  const load = () => api('/对账').then(setData).catch((e) => setErr(e.message))
-  useEffect(() => { load() }, [])
-  if (err) return <div className="panel err">{err}</div>
-  if (!data) return <div className="panel">加载中</div>
+  const [tick, setTick] = React.useState(0)
   return (
-    <div className="panel">
+    <div className="panel" data-testid="reconcile-page">
       <h2>轧差</h2>
-      <div className="grid">
-        {Object.entries(data).map(([k, v]) => (
-          <div className="stat" key={k}><div className="n">{v}</div><div className="l">{k}</div></div>
-        ))}
-      </div>
-      <div className="row"><button type="button" className="secondary" onClick={load}>刷新</button></div>
+      <p className="msg">
+        轧差重放口径与定臂一致：按验码单物化的实际承运通道（COALESCE(切备列, 择路列)）重算，
+        不按轨迹汇总另立第二账。快照缓存拧花时，重放落缓存或纠偏即可清零差额。
+      </p>
+      <ReconcileDiffProbe tick={tick} onChanged={() => setTick((t) => t + 1)} />
     </div>
   )
 }

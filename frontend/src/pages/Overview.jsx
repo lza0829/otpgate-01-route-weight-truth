@@ -1,22 +1,27 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
+import { RoadBucketProbe } from '../components/probes'
 
 export default function Overview() {
   const [data, setData] = useState(null)
   const [err, setErr] = useState('')
+  const [tick, setTick] = useState(0)
   const load = () => api('/总览').then(setData).catch((e) => setErr(e.message))
-  useEffect(() => { load() }, [])
+  useEffect(() => { load() }, [tick])
   if (err) return <div className="panel err">{err}</div>
   if (!data) return <div className="panel">加载中</div>
   const d = data.分布 || {}
   return (
-    <div className="panel">
+    <div className="panel" data-testid="overview-page">
       <h2>路况</h2>
       <div className="grid">
         {Object.entries(d).map(([k, v]) => (
           <div className="stat" key={k}><div className="n">{v}</div><div className="l">{k}</div></div>
         ))}
       </div>
+
+      <RoadBucketProbe tick={tick} onChanged={() => { setTick((t) => t + 1); load() }} />
+
       <h2>在途投递</h2>
       <div className="table-wrap">
         <table>
@@ -39,7 +44,9 @@ export default function Overview() {
           </tbody>
         </table>
       </div>
-      <div className="row"><button type="button" className="secondary" onClick={load}>刷新</button></div>
+      <div className="row">
+        <button type="button" className="secondary" onClick={() => { setTick((t) => t + 1); load() }}>刷新</button>
+      </div>
     </div>
   )
 }

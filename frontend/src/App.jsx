@@ -9,6 +9,8 @@ import Receipts from './pages/Receipts'
 import Reconcile from './pages/Reconcile'
 import Settings from './pages/Settings'
 import Audit from './pages/Audit'
+import Fixtures from './pages/Fixtures'
+import ProbePage from './pages/ProbePage'
 
 const links = [
   ['/', '路况'],
@@ -20,6 +22,7 @@ const links = [
   ['/轧差', '轧差'],
   ['/渠规', '渠规'],
   ['/事件痕', '事件痕'],
+  ['/夹具页01', '夹具页01'],
 ]
 
 export default function App() {
@@ -50,6 +53,12 @@ export default function App() {
           <Route path="/轧差" element={<Reconcile />} />
           <Route path="/渠规" element={<Settings />} />
           <Route path="/事件痕" element={<Audit />} />
+          <Route path="/夹具页01" element={<Fixtures />} />
+          <Route path="/夹具" element={<Fixtures />} />
+          <Route path="/fixtures" element={<Fixtures />} />
+          <Route path="/探针/:key" element={<ProbePage />} />
+          <Route path="/probe/:key" element={<ProbePage />} />
+          <Route path="/probes/:key" element={<ProbePage />} />
         </Routes>
       </main>
     </div>

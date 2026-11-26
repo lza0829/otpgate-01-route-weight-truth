@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS sends (
   created_at TEXT NOT NULL,
   sent_at TEXT,
   finished_at TEXT,
+  -- 择路真源（臂 A）：投递当下把权重/策略快照与命中通道物化到本行。
+  channel_materialized INTEGER NOT NULL DEFAULT 0,
+  materialized_at TEXT,
+  pick_mode TEXT NOT NULL DEFAULT '',
+  weight_main INTEGER,
+  weight_backup INTEGER,
+  pick_weight INTEGER,
   FOREIGN KEY(channel_id) REFERENCES channels(id),
   FOREIGN KEY(failover_channel_id) REFERENCES channels(id)
 );
@@ -68,14 +75,62 @@ CREATE TABLE IF NOT EXISTS audit_events (
   created_at TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT ''
 );
+-- 投递轨迹里的选路痕迹。臂 A 下仅为“附件/旁证”，不得反过来覆盖 sends 物化通道。
+CREATE TABLE IF NOT EXISTS route_traces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  send_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
+  stage TEXT NOT NULL,
+  policy_mode TEXT NOT NULL DEFAULT '',
+  truth_arm TEXT NOT NULL DEFAULT 'materialized',
+  weight_main INTEGER,
+  weight_backup INTEGER,
+  decisive_weight INTEGER,
+  candidates_json TEXT NOT NULL DEFAULT '[]',
+  channel_id INTEGER,
+  channel_name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT '',
+  forced INTEGER NOT NULL DEFAULT 0,
+  authoritative INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(send_id) REFERENCES sends(id),
+  FOREIGN KEY(channel_id) REFERENCES channels(id)
+);
+-- 路况在途桶：由 sends 物化通道按“实际投递通道”集合重算的可重建缓存。
+CREATE TABLE IF NOT EXISTS road_buckets (
+  channel_id INTEGER PRIMARY KEY,
+  inflight INTEGER NOT NULL DEFAULT 0,
+  twisted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(channel_id) REFERENCES channels(id)
+);
+-- 轧差重放快照：上次按物化真源重放后落下的缓存，可拧花、可纠偏。
+CREATE TABLE IF NOT EXISTS reconcile_snapshot (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  caliber_json TEXT NOT NULL DEFAULT '{}',
+  twisted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 """
+
+# 旧库增量列（CREATE TABLE IF NOT EXISTS 不会给已存在的 sends 补列）。
+_SEND_COLUMNS = {
+    "channel_materialized": "INTEGER NOT NULL DEFAULT 0",
+    "materialized_at": "TEXT",
+    "pick_mode": "TEXT NOT NULL DEFAULT ''",
+    "weight_main": "INTEGER",
+    "weight_backup": "INTEGER",
+    "pick_weight": "INTEGER",
+}
 
 
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=10000")
     return conn
 
 
@@ -92,9 +147,17 @@ def db():
         conn.close()
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(sends)").fetchall()}
+    for name, decl in _SEND_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE sends ADD COLUMN {name} {decl}")
+
+
 def init_db() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict | None:
